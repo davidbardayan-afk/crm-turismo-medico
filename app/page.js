@@ -26,6 +26,8 @@ export default function Page() {
   const [editForm, setEditForm] = useState({ etapa: 'registrado', notas: '' });
   const [showNewModal, setShowNewModal] = useState(false);
   const [newForm, setNewForm] = useState(defaultNewForm());
+  const [importState, setImportState] = useState(null); // null | {filename, parsedLeads, mapping, headers, raw}
+  const [importing, setImporting] = useState(false);
   const [toast, setToast] = useState('');
   const [newCardId, setNewCardId] = useState(null);
   const toastTimer = useRef(null);
@@ -226,6 +228,162 @@ export default function Page() {
     showToast('CSV descargado');
   }
 
+  // ─── IMPORT CSV ──────────────────────────────────────────
+  function parseCSVText(text) {
+    // Quitar BOM
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+
+    const rows = [];
+    let cur = '';
+    let row = [];
+    let inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      const next = text[i + 1];
+
+      if (inQuotes) {
+        if (c === '"' && next === '"') { cur += '"'; i++; }
+        else if (c === '"') { inQuotes = false; }
+        else { cur += c; }
+      } else {
+        if (c === '"') { inQuotes = true; }
+        else if (c === ',') { row.push(cur); cur = ''; }
+        else if (c === '\n' || c === '\r') {
+          if (c === '\r' && next === '\n') i++;
+          row.push(cur);
+          if (row.some(v => v.trim() !== '')) rows.push(row);
+          row = []; cur = '';
+        }
+        else { cur += c; }
+      }
+    }
+    if (cur || row.length) {
+      row.push(cur);
+      if (row.some(v => v.trim() !== '')) rows.push(row);
+    }
+    return rows;
+  }
+
+  // Diccionario de detección de columnas comunes
+  const FIELD_ALIASES = {
+    nombre:    ['nombre', 'name', 'full name', 'nombre completo', 'first name', 'lead name', 'cliente'],
+    email:     ['email', 'correo', 'correo electrónico', 'correo electronico', 'e-mail', 'mail'],
+    telefono:  ['telefono', 'teléfono', 'phone', 'phone number', 'whatsapp', 'celular', 'movil', 'móvil', 'numero', 'número', 'número de whatsapp'],
+    fecha:     ['fecha', 'fecha de creación', 'fecha de creacion', 'created', 'created at', 'created time', 'date', 'created_time'],
+    origen:    ['origen', 'source', 'origin', 'campaña', 'campaign', 'ad name', 'fuente'],
+    canal:     ['canal', 'channel', 'platform', 'plataforma'],
+    formulario:['formulario', 'form', 'form name', 'form_name'],
+    notas:     ['notas', 'notes', 'comentarios', 'comments', 'observaciones'],
+  };
+
+  function autoDetectMapping(headers) {
+    const mapping = {};
+    const used = new Set();
+    headers.forEach((h, idx) => {
+      const norm = (h || '').toLowerCase().trim();
+      for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
+        if (mapping[field] !== undefined) continue;
+        if (aliases.includes(norm)) {
+          mapping[field] = idx;
+          used.add(idx);
+          break;
+        }
+      }
+    });
+    return mapping;
+  }
+
+  function handleCSVFile(file) {
+    const reader = new FileReader();
+    reader.onload = ev => {
+      try {
+        const text = ev.target.result;
+        const rows = parseCSVText(text);
+        if (rows.length < 2) {
+          showToast('El CSV está vacío o no tiene datos');
+          return;
+        }
+        const headers = rows[0].map(h => h.trim());
+        const dataRows = rows.slice(1);
+        const mapping = autoDetectMapping(headers);
+
+        const parsedLeads = applyMapping(dataRows, mapping);
+
+        setImportState({
+          filename: file.name,
+          totalRows: dataRows.length,
+          headers,
+          mapping,
+          rawRows: dataRows, // guardamos para re-mapeo
+          parsedLeads,
+        });
+      } catch (err) {
+        console.error(err);
+        showToast('Error al leer el CSV: ' + err.message);
+      }
+    };
+    reader.readAsText(file, 'UTF-8');
+  }
+
+  function applyMapping(rows, mapping) {
+    return rows.map(row => ({
+      nombre:    mapping.nombre !== undefined    ? (row[mapping.nombre] || '').trim() : '',
+      email:     mapping.email !== undefined     ? (row[mapping.email] || '').trim() : '',
+      telefono:  mapping.telefono !== undefined  ? (row[mapping.telefono] || '').trim() : '',
+      fecha:     mapping.fecha !== undefined     ? (row[mapping.fecha] || '').trim() : '',
+      origen:    mapping.origen !== undefined    ? (row[mapping.origen] || '').trim() || 'Importado' : 'Importado',
+      canal:     mapping.canal !== undefined     ? (row[mapping.canal] || '').trim() : '',
+      formulario:mapping.formulario !== undefined? (row[mapping.formulario] || '').trim() : 'csv',
+      notas:     mapping.notas !== undefined     ? (row[mapping.notas] || '').trim() : '',
+    })).filter(l => l.nombre);
+  }
+
+  function onImportFileChange(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    handleCSVFile(file);
+    e.target.value = ''; // permitir re-seleccionar el mismo archivo
+  }
+
+  function updateMapping(field, value) {
+    if (!importState) return;
+    const newMapping = { ...importState.mapping };
+    if (value === '' || value === null) {
+      delete newMapping[field];
+    } else {
+      newMapping[field] = parseInt(value, 10);
+    }
+    // Reconstruir parsedLeads con el nuevo mapping
+    // Necesitamos re-leer las filas - las guardamos también
+    setImportState({ ...importState, mapping: newMapping });
+  }
+
+  async function confirmImport() {
+    if (!importState || importState.parsedLeads.length === 0) return;
+    setImporting(true);
+    try {
+      const res = await fetch('/api/leads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          leads: importState.parsedLeads,
+          skipDuplicates: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error');
+      setLeads(data.leads);
+      setImportState(null);
+      const s = data.summary;
+      showToast(`Importados ${s.created} · ${s.duplicates} duplicados omitidos`);
+    } catch (e) {
+      showToast('Error al importar: ' + e.message);
+    } finally {
+      setImporting(false);
+    }
+  }
+
   // Keyboard
   useEffect(() => {
     function onKey(e) {
@@ -303,6 +461,15 @@ export default function Page() {
           Nuevo lead
         </button>
         <button className="btn" onClick={exportCSV}>Exportar CSV</button>
+        <label className="btn" style={{ cursor: 'pointer' }}>
+          Importar CSV
+          <input
+            type="file"
+            accept=".csv,text/csv"
+            onChange={onImportFileChange}
+            style={{ display: 'none' }}
+          />
+        </label>
         <button className="btn btn-danger" onClick={resetAll}>Reiniciar</button>
       </div>
 
@@ -509,6 +676,89 @@ export default function Page() {
                 <button className="btn" onClick={() => setShowNewModal(false)}>Cancelar</button>
                 <button className="btn btn-primary" onClick={saveNew} disabled={syncing}>
                   {syncing ? 'Guardando…' : 'Crear lead'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: importar CSV */}
+      {importState && (
+        <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && !importing && setImportState(null)}>
+          <div className="modal" style={{ maxWidth: 640 }}>
+            <h2>Importar CSV</h2>
+            <div className="modal-stage">{importState.filename} · {importState.totalRows} filas detectadas</div>
+
+            <div style={{ background: 'var(--bg-darker)', padding: 12, borderRadius: 6, marginBottom: 16, fontSize: 12, color: 'var(--ink-soft)' }}>
+              Confirma a qué campo del CRM corresponde cada columna del CSV. Los duplicados (por correo o teléfono) se omiten automáticamente.
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
+              {[
+                { key: 'nombre',    label: 'Nombre *', required: true },
+                { key: 'telefono',  label: 'Teléfono / WhatsApp' },
+                { key: 'email',     label: 'Correo electrónico' },
+                { key: 'fecha',     label: 'Fecha de creación' },
+                { key: 'origen',    label: 'Origen' },
+                { key: 'canal',     label: 'Canal' },
+                { key: 'formulario',label: 'Formulario' },
+                { key: 'notas',     label: 'Notas' },
+              ].map(field => (
+                <div key={field.key} className="modal-field" style={{ marginBottom: 0 }}>
+                  <span className="modal-label">{field.label}</span>
+                  <select
+                    value={importState.mapping[field.key] ?? ''}
+                    onChange={e => {
+                      const value = e.target.value;
+                      const newMapping = { ...importState.mapping };
+                      if (value === '') delete newMapping[field.key];
+                      else newMapping[field.key] = parseInt(value, 10);
+                      setImportState({
+                        ...importState,
+                        mapping: newMapping,
+                        parsedLeads: applyMapping(importState.rawRows, newMapping),
+                      });
+                    }}
+                  >
+                    <option value="">— No mapear —</option>
+                    {importState.headers.map((h, idx) => (
+                      <option key={idx} value={idx}>{h || `Columna ${idx + 1}`}</option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+
+            {/* Preview de primeros 3 leads */}
+            {importState.parsedLeads.length > 0 && (
+              <div style={{ marginBottom: 16 }}>
+                <div className="modal-label">Vista previa (primeros 3)</div>
+                <div style={{ background: 'var(--bg)', borderRadius: 6, padding: 10, fontSize: 12, fontFamily: 'JetBrains Mono, monospace' }}>
+                  {importState.parsedLeads.slice(0, 3).map((l, i) => (
+                    <div key={i} style={{ marginBottom: 6, color: 'var(--ink-soft)' }}>
+                      <strong style={{ color: 'var(--ink)' }}>{l.nombre || '(sin nombre)'}</strong>
+                      {l.email && ` · ${l.email}`}
+                      {l.telefono && ` · ${l.telefono}`}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 16 }}>
+              Se importarán <strong style={{ color: 'var(--ink)' }}>{importState.parsedLeads.length}</strong> leads
+              {importState.totalRows > importState.parsedLeads.length &&
+                ` (${importState.totalRows - importState.parsedLeads.length} filas sin nombre se omitirán)`}.
+              Todos entrarán en la columna <strong style={{ color: 'var(--ink)' }}>Registrado</strong>.
+            </div>
+
+            <div className="modal-actions">
+              <div />
+              <div className="modal-actions-right">
+                <button className="btn" onClick={() => setImportState(null)} disabled={importing}>Cancelar</button>
+                <button className="btn btn-primary" onClick={confirmImport} disabled={importing || importState.parsedLeads.length === 0}>
+                  {importing ? 'Importando…' : `Importar ${importState.parsedLeads.length} leads`}
                 </button>
               </div>
             </div>
