@@ -37,35 +37,101 @@ export async function GET() {
   }
 }
 
-// POST /api/leads — crear nuevo
+function nowFormatted() {
+  const now = new Date();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  let h = now.getHours();
+  const min = String(now.getMinutes()).padStart(2, '0');
+  const ampm = h >= 12 ? 'pm' : 'am';
+  h = h % 12 || 12;
+  return `${mm}/${dd}/${now.getFullYear()} ${h}:${min}${ampm}`;
+}
+
+function makeId() {
+  return `lead_${Date.now()}_${Math.random().toString(36).substr(2, 7)}`;
+}
+
+function normalizePhone(p) {
+  return (p || '').replace(/\D/g, '');
+}
+
+function buildLead(input) {
+  return {
+    id: makeId(),
+    fecha: (input.fecha || '').trim() || nowFormatted(),
+    nombre: (input.nombre || '').trim(),
+    email: (input.email || '').trim(),
+    origen: (input.origen || 'Manual').trim(),
+    formulario: (input.formulario || 'manual').trim(),
+    canal: (input.canal || 'WhatsApp').trim(),
+    etapa: input.etapa || 'registrado',
+    telefono: (input.telefono || '').trim(),
+    notas: (input.notas || '').trim(),
+  };
+}
+
+// POST /api/leads — crear uno o varios (importación masiva)
+// Body para uno: { nombre, email, telefono, ... }
+// Body para varios: { leads: [ {...}, {...} ], skipDuplicates: true }
 export async function POST(req) {
   try {
     const body = await req.json();
+
+    // Importación masiva
+    if (Array.isArray(body.leads)) {
+      const existing = await getLeadsFromStore();
+      const skipDuplicates = body.skipDuplicates !== false; // default true
+
+      // Set de identificadores existentes para detectar duplicados
+      const existingEmails = new Set(
+        existing.map(l => (l.email || '').toLowerCase().trim()).filter(Boolean)
+      );
+      const existingPhones = new Set(
+        existing.map(l => normalizePhone(l.telefono)).filter(Boolean)
+      );
+
+      let created = 0;
+      let duplicates = 0;
+      let skipped = 0;
+      const newLeads = [];
+
+      for (const raw of body.leads) {
+        if (!raw.nombre || !raw.nombre.trim()) { skipped++; continue; }
+
+        const email = (raw.email || '').toLowerCase().trim();
+        const phone = normalizePhone(raw.telefono);
+
+        // Detectar duplicado
+        const isDup = (email && existingEmails.has(email)) ||
+                      (phone && existingPhones.has(phone));
+
+        if (isDup && skipDuplicates) {
+          duplicates++;
+          continue;
+        }
+
+        const lead = buildLead(raw);
+        newLeads.push(lead);
+        if (email) existingEmails.add(email);
+        if (phone) existingPhones.add(phone);
+        created++;
+      }
+
+      const merged = [...newLeads, ...existing];
+      await saveLeadsToStore(merged);
+
+      return NextResponse.json({
+        leads: merged,
+        summary: { created, duplicates, skipped, total: body.leads.length }
+      });
+    }
+
+    // Lead individual
     if (!body.nombre || !body.nombre.trim()) {
       return NextResponse.json({ error: 'Nombre requerido' }, { status: 400 });
     }
-    const now = new Date();
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const dd = String(now.getDate()).padStart(2, '0');
-    let h = now.getHours();
-    const min = String(now.getMinutes()).padStart(2, '0');
-    const ampm = h >= 12 ? 'pm' : 'am';
-    h = h % 12 || 12;
-    const fecha = `${mm}/${dd}/${now.getFullYear()} ${h}:${min}${ampm}`;
-
-    const newLead = {
-      id: `lead_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
-      fecha,
-      nombre: body.nombre.trim(),
-      email: (body.email || '').trim(),
-      origen: body.origen || 'Manual',
-      formulario: 'manual',
-      canal: body.canal || 'WhatsApp',
-      etapa: body.etapa || 'registrado',
-      telefono: (body.telefono || '').trim(),
-      notas: (body.notas || '').trim(),
-    };
-
+    const newLead = buildLead(body);
     const leads = await getLeadsFromStore();
     leads.unshift(newLead);
     await saveLeadsToStore(leads);
